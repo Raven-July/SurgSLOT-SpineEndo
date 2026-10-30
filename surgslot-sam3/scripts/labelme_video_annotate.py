@@ -25,7 +25,7 @@ from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parents[2]
 SAM3_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_INPUT = ROOT.parent / "Data/邢静远Segment0006_t193p000s_fps10_n90"
+DEFAULT_INPUT = ROOT / "inputs/round_1/manual/邢静远Segment0006_t193p000s_fps10_n90"
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp"}
 
 
@@ -989,10 +989,42 @@ def render_overlay(frame, masks, colors, conflicts, alpha, original_masks=None):
     return overlay
 
 
+def tracked_masks(masks, temporal_info):
+    """Use exactly the evidence behind the existing visual's tracked counter."""
+    return {k: v for k, v in masks.items() if temporal_info.get(k, {}).get("used")}
+
+
+def mask_centers(mask):
+    """One interior point per component, even for concave masks and holes."""
+    centers = []
+    for region in components(mask):
+        distance = cv2.distanceTransform(np.pad(region, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+        y, x = np.unravel_index(distance.argmax(), distance.shape)
+        centers.append((int(x), int(y)))
+    return centers
+
+
+def render_filtered(frame, masks, colors, alpha):
+    overlay = render_overlay(frame, masks, colors, [], alpha)
+    for mask in masks.values():
+        for x, y in mask_centers(mask):
+            marker = np.zeros(mask.shape, np.uint8)
+            cv2.circle(marker, (x, y), 5, 1, -1)
+            overlay[(marker & mask).astype(bool)] = (0, 0, 0)
+            marker.fill(0)
+            cv2.circle(marker, (x, y), 2, 1, -1)
+            overlay[(marker & mask).astype(bool)] = (255, 255, 255)
+    return overlay
+
+
 def export_results(
-    frames, documents, anchors, tasks, work, output, visual, args, refinements=None
+    frames, documents, anchors, tasks, work, output, visual, args, refinements=None,
+    filtered_dir=None,
 ):
     refinements = refinements or []
+    machine_source = any(doc and (doc.get("surgslot_generated") or
+                                 doc.get("flags", {}).get("machine_generated"))
+                         for doc in documents)
     by_frame = {}
     for task in tasks:
         for span in task["spans"]:
@@ -1033,6 +1065,16 @@ def export_results(
     )
     if not writer.isOpened():
         raise RuntimeError("OpenCV MP4 writer failed to open")
+    filtered_writer = None
+    if filtered_dir is not None:
+        filtered_dir.mkdir(parents=True, exist_ok=True)
+        filtered_writer = cv2.VideoWriter(
+            str(filtered_dir / "preview.mp4"), cv2.VideoWriter_fourcc(*"mp4v"),
+            args.fps, (width + width % 2, height + height % 2),
+        )
+        if not filtered_writer.isOpened():
+            writer.release()
+            raise RuntimeError("OpenCV filtered MP4 writer failed to open")
     reviews, generated, preserved, hole_count, source_count, replaced = (
         [],
         0,
@@ -1198,12 +1240,14 @@ def export_results(
             )
             doc["surgslot"] = {
                 "frame_index": index,
-                "human_labels_authoritative": True,
+                "human_labels_authoritative": not machine_source,
+                "source_annotation_kind": "machine_generated" if machine_source else "manual",
                 "boundary_policy": (
                     "refine_with_fallback" if args.refine else "preserve"
                 ),
                 "automatic": evidence,
                 "temporal": temporal_info,
+                "tracked_labels": sorted(tracked_masks(masks, temporal_info)),
                 "boundary_coordination": coordination,
                 "source_raw": len(raw_manual),
                 "source_valid": len(manual),
@@ -1238,6 +1282,15 @@ def export_results(
                     overlay, 0, height % 2, 0, width % 2, cv2.BORDER_CONSTANT
                 )
             )
+            if filtered_writer is not None:
+                filtered_overlay = render_filtered(
+                    image, tracked_masks(masks, temporal_info), colors, args.alpha
+                )
+                if not cv2.imwrite(str(filtered_dir / f"{frame.stem}.jpg"), filtered_overlay):
+                    raise RuntimeError(f"Cannot write filtered overlay for {frame}")
+                filtered_writer.write(cv2.copyMakeBorder(
+                    filtered_overlay, 0, height % 2, 0, width % 2, cv2.BORDER_CONSTANT
+                ))
             reviews.append(
                 {
                     "frame": frame.name,
@@ -1258,6 +1311,8 @@ def export_results(
             )
     finally:
         writer.release()
+        if filtered_writer is not None:
+            filtered_writer.release()
     write_json(output / "review.json", reviews)
     return {
         "frames": len(frames),
@@ -1284,9 +1339,6 @@ def export_refinements(frames, documents, workers, work, directory, args):
     for index in sorted({r["frame"] for r in records}):
         doc = apply_refinements(documents[index], index, records, work, args)
         shapes = doc["shapes"]
-        doc.update({"imagePath": frames[index].name, "imageData": None})
-        write_json(directory / frames[index].with_suffix(".json").name, doc)
-        shutil.copy2(frames[index], directory / frames[index].name)
         image, panels = cv2.imread(str(frames[index])), []
         for regions, title in [
             (documents[index]["shapes"], "Original"),
@@ -1304,11 +1356,12 @@ def export_refinements(frames, documents, workers, work, directory, args):
                 panel, title, (24, 34), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2
             )
             panels.append(panel)
-        cv2.imwrite(
+        saved = cv2.imwrite(
             str(directory / f"{frames[index].stem}_comparison.jpg"),
             np.concatenate(panels, axis=1),
         )
-    write_json(directory / "refinement_report.json", records)
+        if not saved:
+            raise RuntimeError(f"Cannot write comparison for {frames[index]}")
     return records
 
 
@@ -1318,7 +1371,7 @@ def parse_args(argv=None):
     )
     p.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     p.add_argument("--output-root", type=Path, default=ROOT / "outputs")
-    p.add_argument("--name", help="Output subfolder name; default is input folder name")
+    p.add_argument("--name", help="Run subfolder inside video folder; default is input folder name")
     p.add_argument(
         "--checkpoint",
         type=Path,
@@ -1500,11 +1553,12 @@ def main(argv=None):
     name = args.name or args.input.name
     if Path(name).name != name or name in (".", ".."):
         raise ValueError("--name must be a single folder name")
-    output = args.output_root.resolve() / name
+    output = args.output_root.resolve() / args.input.name / name
     visual, refined = output.with_name(name + "_visual"), output.with_name(
         name + "_refined"
     )
-    for directory in (output, visual, refined):
+    filtered_dir = output.with_name(name + "_filtered")
+    for directory in (output, visual, refined, filtered_dir):
         if (
             directory == args.input
             or args.input in directory.parents
@@ -1517,6 +1571,7 @@ def main(argv=None):
             )
     output.mkdir(parents=True)
     visual.mkdir(parents=True)
+    refined.mkdir(parents=True)
     work = Path(tempfile.mkdtemp(prefix=".work_", dir=output))
     frame_dir = work / "frames"
     frame_dir.mkdir()
@@ -1539,7 +1594,8 @@ def main(argv=None):
             frames, documents, workers, work, refined, args
         )
         summary = export_results(
-            frames, documents, anchors, tasks, work, output, visual, args, refinements
+            frames, documents, anchors, tasks, work, output, visual, args, refinements,
+            filtered_dir=filtered_dir,
         )
         write_json(output / "refinement_report.json", refinements)
         for filename, checksum in hashes.items():

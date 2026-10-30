@@ -12,6 +12,7 @@ venv/
 # Experiment outputs
 # Unanchored rules apply to every backbone directory.
 *_logs/
+inputs/
 outputs/
 results/
 logs/

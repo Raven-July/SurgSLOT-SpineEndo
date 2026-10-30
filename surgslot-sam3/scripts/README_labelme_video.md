@@ -6,6 +6,29 @@
 局部细化失败时回退人工区域作为后续时序融合的依据，不再逐帧冻结它的边界。
 原始数据只读；不训练、不做文本语义检测、不改核心模型。
 
+## 视觉案例生成初始标注
+
+新增独立入口 [visual_case_annotate.py](visual_case_annotate.py)，使用
+`inputs/round_1/manual` 的人工类别与区域建立视觉案例，为 `raw` 中的图片序列
+生成稀疏 LabelMe 锚点，保存在 `inputs/round_1/generated/<视频名>`。
+之后将该目录传给本文传播入口，按原有流程细化与双向传播。
+机器锚点保留 `generated/automatic/rough/needs_review` 标记，来源不会被写成人工确认。
+
+~~~bash
+# 只读检查类别覆盖、tracked 来源与目标帧，不加载 GPU 模型、不写输出
+python surgslot-sam3/scripts/visual_case_annotate.py --dry-run
+
+# 为 raw 下全部视频生成初始标注；选择有足够空闲显存的卡
+python surgslot-sam3/scripts/visual_case_annotate.py --gpu 1
+
+# 将一个 generated 视频交给原传播入口
+python surgslot-sam3/scripts/labelme_video_annotate.py \
+  --input inputs/round_1/generated/邢静远Segment0001_t23p000s_fps10_n90 \
+  --gpus 1 --name visual_case_v1 --fps 10
+~~~
+
+案例选择、多案例投票及参数见 [视觉案例说明](README_visual_case.md)。
+
 ## 运行
 
 在项目根目录：
@@ -17,7 +40,7 @@ python surgslot-sam3/scripts/labelme_video_annotate.py \
 ~~~
 
 本机 Python 为 /home/share/yzy/miniconda3/envs/surgslot-sam3/bin/python。
-默认输入是项目父目录 Data/邢静远Segment0006_t193p000s_fps10_n90，
+默认输入是 inputs/round_1/manual/邢静远Segment0006_t193p000s_fps10_n90，
 默认 checkpoint 为 surgslot-sam3/checkpoints/surgslot-sam3_iSurg.pt。
 已有输出不覆盖；重复运行用新的 --name，省略时采用输入目录名。
 
@@ -26,27 +49,52 @@ python surgslot-sam3/scripts/labelme_video_annotate.py \
 支持等尺寸 JPG/JPEG/PNG/BMP 和同名的部分/全部 LabelMe JSON，
 按自然数字顺序排列，支持 polygon、circle、rectangle 区域。
 
+## 直接把现有 JSON 绘制进源目录视频
+
+只渲染已有图片与同名 JSON，使用 `surgslot-sam3` 环境：
+
+~~~bash
+python surgslot-sam3/scripts/render_labelme_video.py \
+  --input inputs/round_1/manual/邢静远Segment0006_t193p000s_fps10_n90 \
+  --fps 10 --overwrite
+~~~
+
+输出为原目录内的 `<目录名>.mp4`，已有视频须显式 `--overwrite`；
+完成全帧解码检查后才替换旧视频。图片、JSON 和目录结构保持原样。
+复用传播入口的 LabelMe 区域栅格化和 `render_overlay`，类别按字母排序使用同一 HSV 配色，
+默认 35% 透明填充、2 像素轮廓和右侧类别图例，重叠区域取颜色均值。
+直接绘制 JSON 的全部 `shapes`，不做过滤、细化或传播；缺少 JSON 的帧保留原图。
+`--alpha` 可调整透明度，不需要 GPU。
+
 ## 输出
 
 ~~~text
 outputs/
-├── 输出名/
-│   ├── frame_....jpg                 # 原始图片字节复制
-│   ├── frame_....json                # 真正采用细化候选的最终 LabelMe 标注
-│   ├── refinement_report.json        # 每个原始 shape 的尝试、接受、回退与导出情况
-│   ├── review.json                   # 新增重叠、双向分歧、细化回退、孔洞等
-│   └── run_report.json               # 汇总、参数、四卡信息、原始 JSON 哈希
-├── 输出名_visual/
-│   ├── frame_....jpg                 # 所有类别在同一张图上叠加
-│   ├── legend.json
-│   └── preview.mp4                   # 默认 10 fps 的全序列视频
-└── 输出名_refined/
-    ├── frame_....jpg + .json         # 人工锚点的细化候选，不含传播补充类别
-    ├── frame_...._comparison.jpg     # 左边医生原始边界，右边细化候选
-    └── refinement_report.json
+└── 视频目录名/                         # 与输入视频目录同名
+    ├── 输出名/                         # --name；省略时仍用输入目录名
+    │   ├── frame_....jpg + .json        # 原图与最终 LabelMe 标注
+    │   ├── refinement_report.json       # 局部细化报告集中保留在主输出
+    │   ├── review.json
+    │   └── run_report.json
+    ├── 输出名_visual/
+    │   ├── frame_....jpg                # 全部类别叠加
+    │   ├── legend.json
+    │   └── preview.mp4
+    ├── 输出名_refined/
+    │   └── frame_...._comparison.jpg     # 仅原始/局部细化对比图
+    └── 输出名_filtered/
+        ├── frame_....jpg                # 仅保留 tracked 类别，mask 内绘制中心点
+        └── preview.mp4                  # 仅图像和视频，不导出标注或报告
 ~~~
 
-LabelMe 使用 Open Dir 打开第一个目录，或直接打开逐帧 JSON。
+`filtered` 严格沿用现有 `tracked` 计数的含义：该帧该类别的
+`surgslot.temporal[label].used=true`，只在最终导出 mask 上筛选，不重新推理。
+跟踪被拒绝、只采用局部回退的类别不保留；无 tracked 类别时输出原图。
+每个连通区域选距离边界最远的内部点，避免凹形或有孔洞的 mask 质心落到外部。
+原图、最终标注及原有完整可视化仍在主输出和 `visual` 中。
+历史输出目录保持原位置，新运行使用上述层级。
+
+LabelMe 使用 Open Dir 打开主输出目录，或直接打开逐帧 JSON。
 imagePath 指向同目录原图，imageData=null，整个目录可以移动。
 报告 JSON 不是逐帧标注文件。
 
@@ -143,12 +191,12 @@ changed_pixels、seed_coverage、area_ratio、iou_with_original 描述与原区�
 
 ~~~bash
 python -m unittest discover -s surgslot-sam3/test \
-  -p test_labelme_video_annotate.py -v
+  -p 'test_*annotate.py' -v
 ~~~
 
 测试覆盖默认全面选择、显式保留、最终几何替换、错位/空预测/面积失控回退、
 正点位置、相邻锚点、双向状态重置、多区域、重叠、JSON 和 MP4 导出，
-以及微圈过滤、可信内部保护、孔洞往返、已有类别时序处理和选择范围保护，共21项。
+以及微圈过滤、可信内部保护、孔洞往返、已有类别时序处理和选择范围保护，共21项；新增视觉案例与输出衔接测试另见 `test_visual_case_annotate.py`。
 真实稀疏验证使用第 21–27 帧、仅 3 个标注锚点，35 个区域全部尝试细化；
 当前测试数据的一处 fat 在副本上人工粗化，医生源目录不变。
 详见 outputs/validation/refine_all_sparse{,_visual,_refined}。
