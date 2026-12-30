@@ -1,8 +1,8 @@
 """Contract tests for assisted annotation; no checkpoint/GPU needed."""
 
-import importlib.util
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
@@ -10,10 +10,11 @@ import cv2
 import numpy as np
 from PIL import Image
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts/labelme_video_annotate.py"
-spec = importlib.util.spec_from_file_location("labelme_video_annotate", SCRIPT)
-app = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(app)
+SAM3_ROOT = Path(__file__).resolve().parents[1]
+if str(SAM3_ROOT) not in sys.path:
+    sys.path.insert(0, str(SAM3_ROOT))
+
+from video_annotate import sam3_engine as app
 
 
 def polygon(label, x=3, y=3, flags=None):

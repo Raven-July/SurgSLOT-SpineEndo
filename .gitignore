@@ -41,3 +41,6 @@ checkpoints/*.safetensors
 build/
 dist/
 /sam2/_C.*
+
+inputs/
+/.codex/
